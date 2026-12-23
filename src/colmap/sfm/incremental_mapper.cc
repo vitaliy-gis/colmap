@@ -44,9 +44,78 @@
 #include "colmap/util/hash_containers.h"
 
 #include <array>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
 
 namespace colmap {
 namespace {
+
+// Experimental temporal ranking. The sequence comes from the capture manifest,
+// never from COLMAP image IDs or names. Default mapper behavior is unchanged.
+using TemporalGap = uint64_t;
+constexpr TemporalGap kUnknownTemporalGap =
+    std::numeric_limits<TemporalGap>::max();
+struct TemporalPosition {
+  std::string drive;
+  uint64_t sequence_index;
+};
+
+struct TemporalRanking {
+  std::map<image_t, TemporalPosition> positions;
+  size_t start_frames = 0;
+
+  TemporalRanking() {
+    const char* path = std::getenv("COLMAP_TEMPORAL_PRIORITY_TABLE");
+    if (!path || !*path) return;
+    if (const char* start = std::getenv("COLMAP_TEMPORAL_PRIORITY_FROM_FRAMES")) {
+      start_frames = std::stoull(start);
+    }
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("Cannot open temporal priority table");
+    image_t image_id;
+    TemporalPosition position;
+    while (input >> image_id >> position.drive >> position.sequence_index) {
+      if (!positions.emplace(image_id, position).second) {
+        throw std::runtime_error("Duplicate temporal priority table image ID");
+      }
+    }
+    if (!input.eof() || positions.empty()) {
+      throw std::runtime_error("Invalid temporal priority table");
+    }
+  }
+
+  bool Enabled(size_t num_reg_frames) const {
+    return !positions.empty() && num_reg_frames >= start_frames;
+  }
+};
+
+std::map<frame_t, TemporalGap> TemporalFrameGaps(
+    const TemporalRanking& ranking,
+    const Reconstruction& rec,
+    const CorrespondenceGraph& graph) {
+  std::map<frame_t, TemporalGap> gaps;
+  for (const image_pair_t pair : graph.ImagePairs()) {
+    const auto [id1, id2] = PairIdToImagePair(pair);
+    if (!rec.ExistsImage(id1) || !rec.ExistsImage(id2) ||
+        graph.NumMatchesBetweenImages(id1, id2) == 0) {
+      continue;
+    }
+    const auto& image1 = rec.Image(id1);
+    const auto& image2 = rec.Image(id2);
+    if (image1.HasPose() == image2.HasPose()) continue;
+    const auto& first = ranking.positions.at(id1);
+    const auto& second = ranking.positions.at(id2);
+    if (first.drive != second.drive) continue;
+    const TemporalGap gap = first.sequence_index > second.sequence_index
+                                ? first.sequence_index - second.sequence_index
+                                : second.sequence_index - first.sequence_index;
+    const frame_t target = image1.HasPose() ? image2.FrameId() : image1.FrameId();
+    auto [it, inserted] = gaps.emplace(target, gap);
+    if (!inserted) it->second = std::min(it->second, gap);
+  }
+  return gaps;
+}
 
 // Seed the intrinsics estimated for the initial image pair onto the
 // reconstruction, leaving them optimizable for bundle adjustment. No-op for
@@ -225,7 +294,43 @@ std::vector<image_t> IncrementalMapper::FindNextImages(const Options& options,
           << ',' << best_source << '\n';
     }
   }
-  std::sort(candidates.begin(),candidates.end(),[&](image_t a,image_t b){return scores[a]>scores[b] || (scores[a]==scores[b] && a<b);});
+  static const TemporalRanking temporal_ranking;
+  const auto aam_order = [&](image_t a, image_t b) {
+    return scores[a] > scores[b] || (scores[a] == scores[b] && a < b);
+  };
+  // Before the laboratory switch and without opt-in, use the original order.
+  if (!temporal_ranking.Enabled(rec.NumRegFrames())) {
+    std::sort(candidates.begin(), candidates.end(), aam_order);
+    return candidates;
+  }
+  const auto gaps = TemporalFrameGaps(temporal_ranking, rec, graph);
+  const auto temporal_gap = [&](image_t id) {
+    const auto it = gaps.find(rec.Image(id).FrameId());
+    return it == gaps.end() ? kUnknownTemporalGap : it->second;
+  };
+  // This changes only the candidate order. No correspondence is removed or
+  // downweighted. All candidates, including those without a same-drive edge,
+  // remain available to the native registration loop.
+  std::sort(candidates.begin(), candidates.end(), [&](image_t a, image_t b) {
+    const auto gap_a = temporal_gap(a);
+    const auto gap_b = temporal_gap(b);
+    return gap_a != gap_b ? gap_a < gap_b : aam_order(a, b);
+  });
+  if (log.is_open()) {
+    std::ofstream priority(diagnostic_trace::NextFile("temporal_ranking", "csv"));
+    priority << std::setprecision(17)
+             << "registered_frames,priority_rank,image_id,frame_id,drive_id,"
+                "sequence_index,gap,max_aam\n";
+    for (size_t rank = 0; rank < candidates.size(); ++rank) {
+      const image_t id = candidates[rank];
+      const auto& position = temporal_ranking.positions.at(id);
+      priority << rec.NumRegFrames() << ',' << rank << ',' << id << ','
+               << rec.Image(id).FrameId() << ',' << position.drive << ','
+               << position.sequence_index << ',';
+      if (temporal_gap(id) != kUnknownTemporalGap) priority << temporal_gap(id);
+      priority << ',' << scores[id] << '\n';
+    }
+  }
   return candidates;
 }
 
